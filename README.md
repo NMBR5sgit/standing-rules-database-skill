@@ -10,15 +10,31 @@ Agents that follow standing rules usually inject every rule into every prompt. T
 
 ## How it works
 
-**Storage:** SQLite (`rules.db`) is the authoritative store — tables `rules`, `rule_versions`, `facts`, `usage_log`, `schema_version` — with a query script (`scripts/rules_db.py`) supporting add / update (auto-versioning) / status / query / facts / log / export-md / export-index. Markdown files under `references/` are generated *views* for human reading, regenerated from the DB — never hand-edited. A structured store parses and queries far faster and more reliably than scanning prose files, and duplicate IDs are rejected by the database itself.
+**Storage:** SQLite (`rules.db`) is the authoritative store — tables include `rules`, `rule_versions`, `facts`, `usage_log`, `schema_version`, structured matching metadata, the equivalence vocabulary, and migration state. `scripts/rules_db.py` supports add / update / status / query / matching status, digest, export, apply, retry, and shadow comparison / facts / log / export-md / export-index. Markdown files under `references/` are generated *views* for human reading, regenerated from the DB — never hand-edited. Original rule text remains authoritative; matching metadata is separate.
+
+### Automatic consultation with the plugin
+
+The companion Standing Rules Database plugin helps ensure relevant rules are consulted automatically for each prompt on clients with a registered hook. It queries the local database and injects tier-1 rules plus every matching tier-2 rule; it does not load every tier-2 rule into every task. The plugin fetches this skill from GitHub and checks for updates, so plugin hooks and skill instructions can be maintained separately.
+
+Before installing, check the [plugin README's compatibility matrix](https://github.com/NMBR5sgit/standing-rules-database-plugin/blob/main/README.md#compatibility-matrix). **Unverified** means end-to-end behavior has not been established; Cursor is **Incompatible**. The plugin warns when it detects a consultation failure, but a hook that never runs cannot report its own failure until another check detects it. A plugin-managed install already registers the hook; do not install a second one.
 
 ### Two tiers
 
 1. **Tier 1 (mandatory, deterministic).** A small set of rules that must apply to *every* job lives in the agent's always-injected memory (memory file, pinned system prompt section — whatever your agent supports). Loaded by construction, never dependent on a lookup. This is the anti-semantic-search guarantee: the rules you cannot afford to miss are never "retrieved," they are simply always there.
 
-2. **Tier 2 (conditional, fetched).** Everything else lives in the database behind a **dispatch index** in SKILL.md. Before starting a task, the agent queries `rules_db.py query --match "<keywords>"`, which returns tier-1 rules plus only the keyword-matched tier-2 rules. The full rule text reaches context only for jobs that need it.
+2. **Tier 2 (conditional, fetched).** Everything else lives in the database. Before starting a task, the agent queries `rules_db.py query --match "<current task text>"`, which returns tier-1 rules plus every matching tier-2 rule. The matcher uses explicit AI-prepared triggers and phrases with deterministic runtime processing; all matches are returned without a top-K limit.
 
 **Single source of truth:** The matching logic is centralized in a single `query_rules` function. Both the manual CLI (`rules_db.py query`) and the automatic per-turn agent consult hook (`standing_rules_consult.py`) call this exact same function. This guarantees that the CLI and the live agent runtime never drift in their recall semantics.
+
+### Structured matching and legacy migration
+
+Runtime lookup uses standard-library Unicode normalization, case folding, a curated versioned stop-word list, conservative plural normalization, a versioned equivalence table, exact trigger terms, meaningful phrases of any length, and explicit applicability conditions. Negation is scoped through its clause and stops at punctuation or contrast/exception boundaries. It does not use embeddings, AI search, unrestricted prefixes, arbitrary similarity thresholds, or result caps. Query construction uses the current submitted prompt supplied by the client hook; code, quotes, and examples are retained because they may be part of the task. The shadow corpus should include both relevant and irrelevant code, quotes, and examples to reveal incidental matches. Earlier history, tool output, and injected rules are not added unless the client itself places them in that prompt field.
+
+The equivalence table is intentionally small and curated rather than a bulk thesaurus import. Add a pair when user feedback or labelled examples justify it; classify it as direct, contextual, or related-not-equivalent, and test an ambiguous pair against both a positive and a negative example. Contextual pairs stay scoped to their compatible subject area. Plural forms belong in normalization, not in the synonym table.
+
+AI prepares matching metadata when a new rule is saved and when a legacy rule is migrated. For a new rule, calculate its source hash with `matching digest`, prepare schema-compliant metadata, and save both together with `add` or `propose --matching-json`. The original text, ID, priority, domain, status, and other rule metadata stay intact. On upgrade, the engine creates a consistent SQLite backup, tracks each rule independently, and leaves unconverted rules searchable through compatibility matching. Migration status remains pending or failed until every rule has validated metadata. Existing databases continue using the former matcher until a labeled shadow corpus validates the switch; `matching status` reports migration and production rollout separately. The corpus must cover every active tier-2 rule with a positive example, include negative examples, match all expected results exactly, and explicitly list every former-matcher result that was reviewed and intentionally dropped. If no agent can perform ingestion, the queue waits and resumes when an agent capable of structured AI work follows the skill. See `templates/matching-metadata.schema.json` for the stable output schema and `scripts/rules_db.py matching status|export|apply|retry|shadow` for the migration/reporting commands.
+
+For rollout, copy `templates/matching-shadow-corpus.example.json`, replace its placeholders with a JSON corpus using `format_version: 1`, `labels_complete: true`, and `cases` containing unique `case_id`, `query`, `expected_rule_ids`, and `reviewed_lost_ids` values. Run `python scripts/rules_db.py matching shadow --corpus <corpus.json> --json`. The report does not promote matching if metadata is pending/failed, a rule lacks a positive example, labels differ from structured results, a former-matcher loss is not reviewed, or the corpus lacks a negative case. `matching shadow --match "<query>"` remains a one-query diagnostic and does not promote. Algorithm/vocabulary changes and edits to existing rules or matching metadata reset approval to legacy mode.
 
 ### Two kinds of triggers
 
@@ -61,11 +77,11 @@ If mandatory rules plus matched rules don't fit the context budget, the agent re
 The design grows the rule count from "what fits in a prompt" (~15–30) to "what fits in a consultable index" — realistically **hundreds of rules**, bounded by:
 
 - **The dispatch index must stay cheap.** One line per domain. Growth means deeper files, not more index rows.
-- **Retrieval is keyword-driven.** The matcher uses token-set intersection and whole-token prefix containment (e.g. `deploy` matches `deployment`), but it does not understand semantics. A rule whose trigger wording doesn't overlap the job's wording can be missed. Mitigations: broad trigger phrasing, "when in doubt query both domains," and cross-referencing from task skills. This is the price of context thrift — and why mandatory rules never depend on retrieval.
+- **Retrieval depends on ingestion quality.** The model prepares triggers when rules are created or migrated, but runtime matching remains deterministic. Poor or incomplete triggers can miss a rule; inspect provenance and the shadow comparison before treating a migration as complete.
 - **Tier 1 has a hard budget.** The always-injected set must stay small (single-digit rules). Everything else must have a recognizable trigger.
 - **Conflict handling is manual.** Fine at human scale; frequent conflicts are a signal to graduate to structured precedence.
 
-## Measured Performance
+## Historical Performance Baseline (v6 matcher)
 
 Real-world measurements on a 38-rule database (7 tier-1, 31 tier-2) show the structural advantage of this design:
 
@@ -73,7 +89,7 @@ Real-world measurements on a 38-rule database (7 tier-1, 31 tier-2) show the str
 - **Focused queries** (e.g., "deployment pipeline" or "gpu server") load ~147 words out of 925 total. Because the ~120-word tier-1 floor is mandatory, the *tier-2 payload* is only ~27 words (under 3% of the database), yielding an ~85% context reduction on the query-specific rules.
 - **Empty/no-match queries** load only tier-1, yielding an **~87% context reduction**.
 
-Query latency for the matching loop is **~0.39 ms** (average over 100 warm `query_rules` runs per query on the live database; per-query averages ranged 0.37–0.42 ms). Python interpreter startup dominates the CLI execution time. Rule count growth to hundreds of rules does not change per-job context cost, only the (still trivial) query time.
+The former v6 matcher measured **~0.39 ms** over 100 warm `query_rules` runs on the then-current local database. That is a historical baseline; the structured matcher’s latency has not yet been measured. Python interpreter startup dominates CLI execution time.
 
 ## Enterprise Sync (Optional)
 
@@ -109,7 +125,7 @@ python scripts/rules_db.py query --match "<your task domain> <your output type>"
 python scripts/rules_db.py export-md
 ```
 
-Copy `SKILL.md` into your agent's skills directory (Hermes, Claude Code skills, or any agent that loads instruction files on demand), keep `templates/seed.example.json` as your starting shape, and mirror your tier-1 rules into your agent's always-injected memory. Then have your agent follow `HOOK-CONTRACT.md` to install the per-turn auto-consult hook — optional, but it is what makes tier-2 rules load themselves instead of waiting for the model to remember.
+Copy `SKILL.md` into your agent's skills directory (Hermes, Claude Code skills, or any agent that loads instruction files on demand), keep `templates/seed.example.json` as your starting shape, and mirror your tier-1 rules into your agent's always-injected memory. For a standalone skill install, have your agent follow `HOOK-CONTRACT.md` to install the per-turn auto-consult hook — optional, but it is what makes tier-2 rules load themselves instead of waiting for the model to remember. Plugin-managed installs already install and register their hook; do not create a second one.
 
 Or install it as a skill directly:
 

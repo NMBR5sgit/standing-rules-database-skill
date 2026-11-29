@@ -1,0 +1,19 @@
+{
+  "version": "1",
+  "words": [
+    "a", "an", "the", "am", "is", "are", "was", "were", "be", "been", "being",
+    "do", "does", "did", "has", "have", "had", "it", "its", "this", "that",
+    "these", "those", "there", "here", "i", "me", "my", "mine", "we", "us",
+    "our", "ours", "you", "your", "yours", "he", "him", "his", "she", "her",
+    "hers", "they", "them", "their", "theirs", "what", "which", "who", "whom",
+    "whose", "where", "why", "how", "all", "any", "both", "each", "few", "many",
+    "more", "most", "other", "some", "such", "than", "then", "once", "also",
+    "very", "just", "about", "above", "across", "after", "against", "along",
+    "among", "around", "before", "behind", "below", "beneath", "beside", "between",
+    "beyond", "despite", "down", "during", "inside", "into",
+    "like", "near", "off", "onto", "outside", "over", "past", "per", "since",
+    "through", "throughout", "toward", "under", "until", "up", "upon", "via",
+    "within", "according", "because", "whether", "although",
+    "though", "whereas", "as"
+  ]
+}

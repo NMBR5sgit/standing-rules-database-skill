@@ -123,7 +123,7 @@ try:
     from rules_db import query_rules               # single source of truth
     con = sqlite3.connect(os.path.join(SKILL, "rules.db"), timeout=2)
     con.row_factory = sqlite3.Row
-    rows = [r for r in query_rules(con, msg) if r["tier"] == 2][:10]
+    rows = [r for r in query_rules(con, msg) if r["tier"] == 2]
     if rows:
         head = f"[standing-rules auto-consult · matched {len(rows)} rule(s)]"
         body = "\n".join(f"[{r['rule_id']} · {r['priority']}] {r['text']}" for r in rows)

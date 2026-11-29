@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "labels_complete": false,
+  "cases": [
+    {
+      "case_id": "positive-example-replace",
+      "query": "Replace with a realistic task that should retrieve a rule.",
+      "expected_rule_ids": ["REPLACE_WITH_ACTIVE_TIER_2_RULE_ID"],
+      "reviewed_lost_ids": []
+    },
+    {
+      "case_id": "negative-example-replace",
+      "query": "Replace with a similar task that should retrieve no rules.",
+      "expected_rule_ids": [],
+      "reviewed_lost_ids": []
+    }
+  ]
+}

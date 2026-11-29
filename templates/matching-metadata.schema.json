@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/NMBR5sgit/standing-rules-database-skill/blob/main/templates/matching-metadata.schema.json",
+  "title": "Standing rule matching metadata",
+  "description": "AI-produced search metadata. The authoritative rule text remains in the rules table.",
+  "type": "object",
+  "required": [
+    "schema_version", "rule_id", "source_sha256", "canonical_concepts",
+    "trigger_terms", "trigger_phrases", "context_domains", "conditions",
+    "actions", "prohibitions", "exceptions", "qualifiers", "negations",
+    "applicability", "equivalence_candidates", "explanation"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "rule_id": {"type": "string", "minLength": 1},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "canonical_concepts": {"$ref": "#/$defs/stringList"},
+    "trigger_terms": {"$ref": "#/$defs/stringList", "description": "Specific concepts; never generic words copied from prose."},
+    "trigger_phrases": {"$ref": "#/$defs/stringList", "description": "Meaningful phrases; preserve negation and logical words."},
+    "context_domains": {"$ref": "#/$defs/stringList"},
+    "conditions": {"$ref": "#/$defs/stringList"},
+    "actions": {"$ref": "#/$defs/stringList"},
+    "prohibitions": {"$ref": "#/$defs/stringList"},
+    "exceptions": {"$ref": "#/$defs/stringList"},
+    "qualifiers": {"$ref": "#/$defs/stringList"},
+    "negations": {"$ref": "#/$defs/stringList"},
+    "applicability": {
+      "type": "object",
+      "required": ["all_of", "any_of", "unless"],
+      "properties": {
+        "all_of": {"$ref": "#/$defs/stringList"},
+        "any_of": {"$ref": "#/$defs/stringList"},
+        "unless": {"$ref": "#/$defs/stringList"}
+      },
+      "additionalProperties": false
+    },
+    "equivalence_candidates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["canonical_term", "term", "relationship"],
+        "properties": {
+          "canonical_term": {"type": "string", "minLength": 1},
+          "term": {"type": "string", "minLength": 1},
+          "relationship": {"enum": ["direct_equivalent", "contextual_equivalent", "related_not_equivalent"]},
+          "context": {"type": "string", "description": "Required for contextual_equivalent; ignored for related_not_equivalent."}
+        },
+        "additionalProperties": false
+      }
+    },
+    "explanation": {"type": "string"}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "stringList": {"type": "array", "items": {"type": "string", "minLength": 1}}
+  }
+}

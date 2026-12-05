@@ -63,7 +63,7 @@ def rule_matches(query: str, row) -> bool:
     """Compatibility matcher for an un-ingested legacy rule."""
     if not query:
         return False
-    fields = ("rule_id", "name", "text", "summary", "tags", "domain")
+    fields = ("name", "text", "summary", "tags", "domain")
     hay = " ".join(str(row[c] or "") for c in fields if row[c] is not None)
     return bool(matching_engine.match_legacy(query, hay))
 
@@ -126,8 +126,10 @@ def query_rules(con, match_str: str) -> list:
     ).fetchall()
     matched = []
     if match_str:
-        rollout = _ensure_matching_rollout_state(con)
-        structured_enabled = rollout["status"] == "structured"
+        # Rollout state is tracked for reporting; production matching is
+        # decided per rule: validated metadata uses the structured matcher,
+        # everything else uses the strict compatibility matcher.
+        _ensure_matching_rollout_state(con)
         rows = con.execute(
             "SELECT r.*, m.metadata_json, m.source_hash AS matching_source_hash, "
             "m.normalizer_version AS matching_normalizer_version, "
@@ -143,7 +145,7 @@ def query_rules(con, match_str: str) -> list:
         for row in rows:
             rule = dict(row)
             metadata = None
-            if (structured_enabled and row["metadata_json"]
+            if (row["metadata_json"]
                     and row["matching_source_hash"] == matching_engine.source_digest(row)):
                 try:
                     candidate = json.loads(row["metadata_json"])
@@ -166,19 +168,23 @@ def query_rules(con, match_str: str) -> list:
                 provenance = matching_engine.match_metadata(match_str, metadata, rule, equivalences)
                 match_state = "validated"
             else:
-                legacy_hay = " ".join(str(rule.get(k) or "")
-                                       for k in ("rule_id", "name", "text", "summary", "tags", "domain"))
-                if structured_enabled:
-                    provenance = matching_engine.match_legacy(match_str, legacy_hay, equivalences)
-                    if matching_engine.match_previous_v6(match_str, legacy_hay) and not provenance:
-                        provenance = [{"path": "legacy_v6_compatibility", "query": match_str,
-                                       "trigger": "legacy rule fields", "relationship": "legacy"}]
-                    match_state = "legacy_fallback"
-                else:
-                    provenance = ([{"path": "legacy_v6_shadow", "query": match_str,
-                                    "trigger": "legacy rule fields", "relationship": "legacy"}]
-                                  if matching_engine.match_previous_v6(match_str, legacy_hay) else [])
-                    match_state = "legacy_shadow"
+                # Compatibility matching for not-yet-ingested rules: exact
+                # normalized terms and controlled equivalences only. Rule
+                # identifiers are excluded so the "sr" token in every rule_id
+                # cannot pollute the haystack; a name that only repeats the
+                # rule ID carries no descriptive content and is dropped too.
+                values = [str(rule.get(k) or "")
+                           for k in ("name", "text", "summary", "tags", "domain")]
+                if values[0].strip().lower() == row["rule_id"].lower():
+                    values[0] = ""
+                legacy_hay = " ".join(values)
+                provenance = matching_engine.match_legacy(match_str, legacy_hay, equivalences)
+                match_state = "legacy_fallback"
+            # A query that names a rule ID resolves to exactly that rule —
+            # an explainable primary-key lookup, never a fuzzy match.
+            if _rule_id_referenced(row["rule_id"], match_str):
+                provenance.append({"path": "rule_id", "query": match_str,
+                                   "trigger": row["rule_id"], "relationship": "exact"})
             if provenance:
                 rule["match_provenance"] = provenance
                 rule["matching_state"] = match_state
@@ -193,6 +199,23 @@ def query_rules(con, match_str: str) -> list:
 def _match(query: str, hay: str) -> bool:
     """Compatibility boolean wrapper used by older integrations and tests."""
     return bool(matching_engine.match_legacy(query, hay))
+
+
+_RULE_ID_PATTERNS: dict = {}
+
+
+def _rule_id_referenced(rule_id: str, match_str: str) -> bool:
+    """True when the query names this exact rule ID (word-boundary, case-insensitive).
+
+    This is a primary-key lookup, not text matching: it lets a query that
+    references a rule by ID resolve to exactly that rule, without letting the
+    "sr" token shared by every rule_id drive matches."""
+    pattern = _RULE_ID_PATTERNS.get(rule_id)
+    if pattern is None:
+        pattern = re.compile(r"(?<![0-9A-Za-z])" + re.escape(rule_id) + r"(?![0-9A-Za-z])",
+                             re.IGNORECASE)
+        _RULE_ID_PATTERNS[rule_id] = pattern
+    return pattern.search(match_str) is not None
 
 
 def connect():
@@ -229,14 +252,18 @@ def _matching_versions():
 
 
 def _ensure_matching_rollout_state(con):
-    """Keep existing databases on the former matcher until labeled shadow approval."""
+    """Track the labeled shadow corpus approval.
+
+    Production matching is decided per rule (validated metadata -> structured
+    matcher; otherwise strict compatibility matching), so this state no longer
+    gates which matcher a rule gets. It records whether a labeled shadow
+    corpus has approved the current engine/vocabulary versions; 'legacy'
+    simply means no approval is on record yet."""
     status = _engine_state_value(con, "matching_rollout_status")
     versions_raw = _engine_state_value(con, "matching_rollout_versions")
     current_versions = _matching_versions()
     if status is None:
-        existing_rules = con.execute(
-            "SELECT COUNT(*) FROM rules WHERE tier=2 AND status='active'").fetchone()[0]
-        status = "legacy" if existing_rules else "structured"
+        status = "legacy"
         _set_engine_state_value(con, "matching_rollout_status", status)
         _set_engine_state_value(con, "matching_rollout_versions",
                                 json.dumps(current_versions, sort_keys=True))
@@ -265,6 +292,11 @@ def _ensure_matching_rollout_state(con):
 
 
 def _invalidate_matching_rollout(con, reason):
+    """Invalidate the labeled shadow corpus approval (reporting state only).
+
+    Called when engine/vocabulary versions drift or a shadow corpus fails.
+    It never changes how individual rules match: every rule is matched either
+    by its validated metadata or by the strict compatibility matcher."""
     rollout = _ensure_matching_rollout_state(con)
     if rollout["status"] == "structured":
         _set_engine_state_value(con, "matching_rollout_status", "legacy")
@@ -498,8 +530,8 @@ def _refresh_matching_migration(con):
         item = con.execute(
             "SELECT source_hash,status FROM matching_migration_items WHERE rule_id=?",
             (row["rule_id"],)).fetchone()
-        if item and item["source_hash"] != digest:
-            _invalidate_matching_rollout(con, f"rule {row['rule_id']} changed")
+        # A changed rule only invalidates ITS OWN metadata; it must never
+        # flip the database-wide matcher (that caused the old over-matching).
         if valid:
             con.execute(
                 "INSERT INTO matching_migration_items(rule_id,source_hash,status,attempts,last_error,updated_at) "
@@ -569,8 +601,6 @@ def _queue_matching_rule(con, rule_id):
     existing = con.execute(
         "SELECT source_hash,status FROM matching_migration_items WHERE rule_id=?",
         (rule_id,)).fetchone()
-    if existing and existing["source_hash"] != digest:
-        _invalidate_matching_rollout(con, f"rule {rule_id} changed")
     metadata = con.execute(
         "SELECT source_hash FROM rule_match_metadata WHERE rule_id=?", (rule_id,)).fetchone()
     if metadata and metadata["source_hash"] == digest:
@@ -663,11 +693,7 @@ def _apply_matching_metadata(con, metadata):
     if errors:
         _record_matching_failure(con, rule_id, digest, errors)
         return False, errors
-    previous = con.execute("SELECT metadata_json FROM rule_match_metadata WHERE rule_id=?",
-                           (rule_id,)).fetchone()
     encoded = json.dumps(cleaned, ensure_ascii=False, sort_keys=True)
-    if previous and previous["metadata_json"] != encoded:
-        _invalidate_matching_rollout(con, f"matching metadata for rule {rule_id} changed")
     con.execute(
         "INSERT INTO rule_match_metadata(rule_id,source_hash,metadata_json,ingestion_version,"
         "normalizer_version,stop_words_version,equivalence_version,validated_at) "
@@ -699,8 +725,8 @@ def cmd_matching_status(con, a):
           "stop_words={stop_words_version}, equivalences={equivalence_version}, "
           "ingestion={ingestion_spec_version}".format(**report))
     print(f"started={report.get('started_at')} completed={report.get('completed_at')}")
-    print(f"production matcher: {report.get('rollout_status')}"
-          f" (shadow corpus {report.get('rollout_corpus_sha256') or 'not approved'})")
+    print(f"shadow corpus approval: {report.get('rollout_status')}"
+          f" (corpus {report.get('rollout_corpus_sha256') or 'not approved'})")
     if report.get("last_error"):
         print(f"last error: {report['last_error']}")
 
@@ -908,7 +934,9 @@ def _matching_shadow_corpus(con, path):
     }, sort_keys=True))
     con.commit()
     report["rollout_status"] = _ensure_matching_rollout_state(con)["status"]
-    report["promotion"] = "enabled" if passed else "not enabled; remain on legacy matcher"
+    report["promotion"] = ("approved: all rules converted and labels matched" if passed
+                           else "not approved; rules without valid metadata keep "
+                                "using strict compatibility matching")
     return report
 
 
@@ -1245,9 +1273,6 @@ def cmd_status(con, a):
     _reject_if_lockdown(con, "status")
     _reject_if_org_owned(con, a.id, "status", a.reason or "user")
     before = con.execute("SELECT * FROM rules WHERE rule_id=?", (a.id,)).fetchone()
-    if (before and before["tier"] == 2 and before["status"] != a.state
-            and (before["status"] == "active" or a.state == "active")):
-        _invalidate_matching_rollout(con, f"tier-2 rule {a.id} activation changed")
     con.execute("UPDATE rules SET status=?, updated_at=? WHERE rule_id=?", (a.state, now(), a.id))
     _audit(con, a.reason or "user", "STATUS", a.id, before,
            con.execute("SELECT * FROM rules WHERE rule_id=?", (a.id,)).fetchone())
@@ -1256,12 +1281,28 @@ def cmd_status(con, a):
     _fire_sync_webhook(_write_event("rule_status_changed", a.id, con))
 
 
-HOOK_HEARTBEATS = [
-    pathlib.Path(os.environ.get("HERMES_HOME")
-                 or (pathlib.Path(os.environ.get("LOCALAPPDATA") or "~").expanduser() / "hermes"))
-    / "agent-hooks" / "standing_rules_hook.heartbeat",
-    pathlib.Path("~/.claude/hooks/standing_rules_hook.heartbeat").expanduser(),
-]
+def _hook_heartbeat_candidates() -> list:
+    """Paths the stale-heartbeat warning checks. Any fresh one means a client
+    auto-consult hook ran recently. The plugin adapter writes its prompt
+    heartbeat into the shared data dir (STANDING_RULES_HOME) unless
+    STANDING_RULES_HOOK_HEARTBEAT relocates it."""
+    paths = [
+        pathlib.Path(os.environ.get("HERMES_HOME")
+                     or (pathlib.Path(os.environ.get("LOCALAPPDATA") or "~").expanduser() / "hermes"))
+        / "agent-hooks" / "standing_rules_hook.heartbeat",
+        pathlib.Path("~/.claude/hooks/standing_rules_hook.heartbeat").expanduser(),
+    ]
+    override = os.environ.get("STANDING_RULES_HOOK_HEARTBEAT")
+    if override:
+        paths.append(pathlib.Path(override).expanduser())
+    else:
+        data_home = pathlib.Path(
+            os.environ.get("STANDING_RULES_HOME")
+            or (pathlib.Path.home() / ".standing-rules-database")).expanduser()
+        paths.append(data_home / "standing_rules_prompt.heartbeat")
+    return paths
+
+HOOK_HEARTBEATS = _hook_heartbeat_candidates()
 HOOK_STALE_SECONDS = 36 * 3600
 
 
@@ -1302,10 +1343,6 @@ def cmd_query(con, a):
                   status=migration.get("status"),
                   pending_rules=migration.get("pending_rules"),
                   failed_rules=migration.get("failed_rules")), file=sys.stderr)
-    if migration.get("rollout_status") != "structured":
-        print("!! WARNING: labeled shadow validation has not approved structured matching; "
-              "existing rules are using the former matcher. Run `matching status` for details.",
-              file=sys.stderr)
     print(f"== MANDATORY tier-1 ({len(t1)}) ==")
     for r in t1:
         print(f"[{r['rule_id']} \u00b7 {r['priority']}] {r['text']}")

@@ -10,13 +10,13 @@ Agents that follow standing rules usually inject every rule into every prompt. T
 
 ## How it works
 
-**Storage:** SQLite (`rules.db`) is the authoritative store — tables include `rules`, `rule_versions`, `facts`, `usage_log`, `schema_version`, structured matching metadata, the equivalence vocabulary, and migration state. `scripts/rules_db.py` supports add / update / status / query / matching status, digest, export, apply, retry, and shadow comparison / facts / log / export-md / export-index. Markdown files under `references/` are generated *views* for human reading, regenerated from the DB — never hand-edited. Original rule text remains authoritative; matching metadata is separate.
+**Storage:** SQLite (`rules.db`) is the authoritative store — tables include `rules`, `rule_versions`, `facts`, `usage_log`, `schema_version`, structured matching metadata, the equivalence vocabulary, and migration state. `scripts/rules_db.py` supports add / update / status / query / matching status, digest, export, apply, retry, and shadow comparison / facts / log / export-md / export-index / paths (read-only install-topology poll). Markdown files under `references/` are generated *views* for human reading, regenerated from the DB — never hand-edited. Original rule text remains authoritative; matching metadata is separate.
 
 ### Automatic consultation with the plugin
 
 The companion Standing Rules Database plugin helps ensure relevant rules are consulted automatically for each prompt on clients with a registered hook. It queries the local database and injects tier-1 rules plus every matching tier-2 rule; it does not load every tier-2 rule into every task. The plugin fetches this skill from GitHub and checks for updates, so plugin hooks and skill instructions can be maintained separately.
 
-Before installing, check the [plugin README's compatibility matrix](https://github.com/NMBR5sgit/standing-rules-database-plugin/blob/main/README.md#compatibility-matrix). **Unverified** means end-to-end behavior has not been established; Cursor is **Incompatible**. The plugin warns when it detects a consultation failure, but a hook that never runs cannot report its own failure until another check detects it. A plugin-managed install already registers the hook; do not install a second one.
+Before installing, check the [plugin README's compatibility matrix](https://github.com/NMBR5sgit/standing-rules-database-plugin/blob/main/README.md#compatibility-matrix). **Unverified** means end-to-end behavior has not been established; Cursor is **Incompatible**. The plugin warns when it detects a consultation failure, but a hook that never runs cannot report its own failure until another check detects it. A plugin-managed install already registers the hook; do not install a second one. The plugin installer also detects installs made by other agents on the same machine: it polls the engine (`rules_db.py paths`), reuses the existing shared database and skill cache, and registers only the new agent — see the plugin README's install section.
 
 ### Two tiers
 

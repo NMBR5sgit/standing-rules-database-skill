@@ -57,6 +57,8 @@ The skill ships with **no rules** — an empty database. Your rules enter your s
 
 The seed file (`templates/seed.example.json`) is an intentionally EMPTY file showing only the shape — the content always comes from the user's own system.
 
+**Shared installs:** before `init`, check whether another agent already installed the database on this machine: `python scripts/rules_db.py paths` (read-only; never creates anything) reports the data home, whether `rules.db` exists, and which agents are registered in `installs.json`. If a database exists, hook into it — never create or overwrite a second one. The plugin's `hooks/install.py --agent <id>` automates exactly this detect-and-reuse flow; run without `--agent` for manual instructions.
+
 ## Dispatch index (query keywords for --match)
 Keep one line per domain. The domains are YOURS — derived from your own systems/projects during bootstrap, not shipped by this skill. Example shape:
 

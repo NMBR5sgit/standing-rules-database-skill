@@ -6,6 +6,8 @@ The markdown files under references/ are generated views (export-md).
 
 Commands:
   init                       create schema
+  paths [--json]             read-only install-topology poll (data home, db,
+                             registered agents); safe to run before init
   seed <seed.json>           bulk-load rules + facts (idempotent upsert)
   add --id --name --text [--summary --tier --domain --priority --tags --owner]  gate first!
   propose --id --name --text ...   add a rule in 'pending' (approval queue)
@@ -1972,10 +1974,81 @@ def cmd_keys(con, a):
               "keys --apply")
 
 
+def _read_install_registry(data_home):
+    """Best-effort read of the shared agent registry (installs.json), written
+    by the plugin installer and hook self-registration. Missing or corrupt
+    files simply report no agents; this never raises."""
+    try:
+        value = json.loads((pathlib.Path(data_home) / "installs.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def cmd_paths(a):
+    """Read-only poll target for installers and other agents: report where the
+    engine stores its data, whether a database exists, and which agents are
+    registered on this machine. Never creates the data home, the database, or
+    the registry, so it is safe to run before `init` and from any agent."""
+    data_home = pathlib.Path(DATA_HOME)
+    db_path = pathlib.Path(DB_PATH)
+    registry_path = data_home / "installs.json"
+    agents = _read_install_registry(data_home).get("agents")
+    agents = agents if isinstance(agents, dict) else {}
+    info = {
+        "data_home": str(data_home),
+        "db_path": str(db_path),
+        "db_exists": db_path.is_file(),
+        "rule_count": None,
+        "schema_version": None,
+        "skill_dir": str(SKILL_DIR),
+        "engine_schema_version": SCHEMA_VERSION,
+        "registry_path": str(registry_path),
+        "registry_exists": registry_path.is_file(),
+        "installed_agents": sorted(agents),
+        "python": sys.executable,
+    }
+    if info["db_exists"]:
+        # The file exists; a plain connect reads it without touching schema.
+        # A missing or unreadable database keeps the None placeholders.
+        try:
+            con = sqlite3.connect(db_path)
+            con.row_factory = sqlite3.Row
+            try:
+                row = con.execute("SELECT COUNT(*) AS n FROM rules").fetchone()
+                info["rule_count"] = int(row["n"]) if row is not None else None
+                row = con.execute("SELECT MAX(v) AS v FROM schema_version").fetchone()
+                info["schema_version"] = int(row["v"]) if row is not None and row["v"] is not None else None
+            finally:
+                con.close()
+        except sqlite3.Error:
+            pass
+    if getattr(a, "json", False):
+        print(json.dumps(info, indent=2))
+        return
+    if info["db_exists"]:
+        db = (f"{db_path} (exists, {info['rule_count']} rules, "
+              f"schema v{info['schema_version']})")
+    else:
+        db = f"{db_path} (missing - create it with: rules_db.py init)"
+    print(f"data_home:  {info['data_home']}")
+    print(f"db_path:    {db}")
+    print(f"skill_dir:  {info['skill_dir']}")
+    registry = f"registry:   {registry_path}"
+    if info["installed_agents"]:
+        registry += f" (agents: {', '.join(info['installed_agents'])})"
+    else:
+        registry += " (no agents registered)"
+    print(registry)
+    print(f"engine:     schema v{info['engine_schema_version']}, python {info['python']}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
+    pa = sub.add_parser("paths", help="read-only install-topology poll (never creates anything)")
+    pa.add_argument("--json", action="store_true")
     s = sub.add_parser("seed"); s.add_argument("path")
     a = sub.add_parser("add"); a.add_argument("--id", required=True); a.add_argument("--name", required=True)
     a.add_argument("--text", required=True); a.add_argument("--summary"); a.add_argument("--tier", type=int, default=2)
@@ -2041,6 +2114,9 @@ def main():
     k.add_argument("--apply", action="store_true",
                    help="execute the deletes the Keys page queued for this machine")
     args = p.parse_args()
+    if args.cmd == "paths":
+        # Polling must never create the data home or the database.
+        return cmd_paths(args)
     con = connect()
     init_db(con)
     {"init": lambda: print("schema ready; matching migration status: " +
